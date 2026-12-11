@@ -51,6 +51,7 @@ import android.net.NetworkRequest
 import android.net.StaticIpConfiguration
 import android.net.TestNetworkInterface
 import android.net.TestNetworkManager
+import android.net.TestNetworkManager.TEST_TAP_PREFIX
 import android.net.cts.EthernetManagerTest.EthernetStateListener.CallbackEntry.EthernetStateChanged
 import android.net.cts.EthernetManagerTest.EthernetStateListener.CallbackEntry.InterfaceStateChanged
 import android.os.Build
@@ -138,7 +139,7 @@ class EthernetManagerTest {
     private val cm by lazy { context.getSystemService(ConnectivityManager::class.java)!! }
     private val handler by lazy { Handler(Looper.getMainLooper()) }
 
-    private val ifaceListener = EthernetStateListener()
+    private val ifaceListener = createTestInterfaceStateListener()
     private val createdIfaces = ArrayList<EthernetTestInterface>()
     private val addedListeners = ArrayList<EthernetStateListener>()
     private val registeredCallbacks = ArrayList<TestableNetworkCallback>()
@@ -195,10 +196,12 @@ class EthernetManagerTest {
     }
 
     private open class EthernetStateListener private constructor(
-        private val history: ArrayTrackRecord<CallbackEntry>
+        private val history: ArrayTrackRecord<CallbackEntry>,
+        private val ifaceFilter: (String) -> Boolean
     ) : InterfaceStateListener, IntConsumer,
                 TrackRecord<EthernetStateListener.CallbackEntry> by history {
-        constructor() : this(ArrayTrackRecord())
+        constructor(ifaceFilter: (String) -> Boolean = { true }) :
+                this(ArrayTrackRecord(), ifaceFilter)
 
         val events = history.newReadHead()
 
@@ -245,7 +248,9 @@ class EthernetManagerTest {
             role: Int,
             cfg: IpConfiguration?
         ) {
-            add(InterfaceStateChanged(iface, state, role, cfg))
+            if (ifaceFilter(iface)) {
+                add(InterfaceStateChanged(iface, state, role, cfg))
+            }
         }
 
         override fun accept(state: Int) {
@@ -286,12 +291,6 @@ class EthernetManagerTest {
         fun assertNoCallback() {
             val cb = events.poll(NO_CALLBACK_TIMEOUT_MS)
             assertNull(cb, "Expected no callback but got $cb")
-        }
-
-        fun assumeNoCallback() {
-            val cb = events.poll(0 /* timeout */)
-            // Note that assumeNull does not exist.
-            assumeTrue(cb == null)
         }
     }
 
@@ -408,6 +407,9 @@ class EthernetManagerTest {
         return (SystemProperties.getInt("persist.adb.tcp.port", -1) > -1 ||
                 SystemProperties.getInt("service.adb.tcp.port", -1) > -1)
     }
+
+    private fun createTestInterfaceStateListener() =
+        EthernetStateListener { it.startsWith(TEST_TAP_PREFIX) }
 
     private fun addInterfaceStateListener(listener: EthernetStateListener) {
         em.addInterfaceStateListener(handler::post, listener)
@@ -563,16 +565,9 @@ class EthernetManagerTest {
 
     @Test
     fun testCallbacks() {
-        // Only run this test when no non-restricted / physical interfaces are present.
-        // This test ensures that interface state listeners function properly, so the assumption
-        // check is explicitly *not* using an interface state listener.
-        // Since restricted interfaces cannot be used for tethering,
-        // assumeNoInterfaceForTetheringAvailable() is an okay proxy.
-        assumeNoUnrestrictedInterfacesAvailable()
-
         // If an interface exists when the callback is registered, it is reported on registration.
         val iface = createInterface()
-        val listener1 = EthernetStateListener()
+        val listener1 = createTestInterfaceStateListener()
         addInterfaceStateListener(listener1)
         listener1.expectCallback(iface, STATE_LINK_UP, ROLE_CLIENT)
 
@@ -582,7 +577,7 @@ class EthernetManagerTest {
         listener1.expectCallback(iface2, STATE_LINK_UP, ROLE_CLIENT)
 
         // Register a new listener, it should see state of all existing interfaces immediately.
-        val listener2 = EthernetStateListener()
+        val listener2 = createTestInterfaceStateListener()
         addInterfaceStateListener(listener2)
         listener2.expectCallback(iface, STATE_LINK_UP, ROLE_CLIENT)
         listener2.expectCallback(iface2, STATE_LINK_UP, ROLE_CLIENT)
@@ -609,7 +604,7 @@ class EthernetManagerTest {
         assumeNoInterfaceForTetheringAvailable()
 
         val iface = createInterface()
-        val listener = EthernetStateListener()
+        val listener = createTestInterfaceStateListener()
         addInterfaceStateListener(listener)
         listener.eventuallyExpect(iface, STATE_LINK_UP, ROLE_CLIENT)
 
@@ -640,15 +635,6 @@ class EthernetManagerTest {
         }
     }
 
-    private fun assumeNoUnrestrictedInterfacesAvailable() {
-        val listener = EthernetStateListener()
-        addInterfaceStateListener(listener)
-
-        // Force interface state listener callbacks to be processed before proceeding.
-        setEthernetEnabled(true)
-        listener.assumeNoCallback()
-    }
-
     @Test
     fun testCallbacks_forServerModeInterfaces() {
         // do not run this test if an interface that can be used for tethering already exists.
@@ -657,7 +643,7 @@ class EthernetManagerTest {
         val iface = createInterface()
         requestTetheredInterface().expectOnAvailable()
 
-        val listener = EthernetStateListener()
+        val listener = createTestInterfaceStateListener()
         addInterfaceStateListener(listener)
         // TODO(b/295146844): do not report IpConfiguration for server mode interfaces.
         listener.eventuallyExpect(iface, STATE_LINK_UP, ROLE_SERVER)
@@ -682,7 +668,7 @@ class EthernetManagerTest {
         requestTetheredInterface().expectOnAvailable()
         removeInterface(iface)
 
-        val listener = EthernetStateListener()
+        val listener = createTestInterfaceStateListener()
         addInterfaceStateListener(listener)
         listener.assertNoCallback()
     }
@@ -851,7 +837,7 @@ class EthernetManagerTest {
     fun testRemoveInterface_whileInServerMode() {
         assumeNoInterfaceForTetheringAvailable()
 
-        val listener = EthernetStateListener()
+        val listener = createTestInterfaceStateListener()
         addInterfaceStateListener(listener)
 
         val iface = createInterface()
@@ -906,7 +892,7 @@ class EthernetManagerTest {
     @Test
     fun testEnableDisableInterface_callbacks() {
         val iface = createInterface()
-        val listener = EthernetStateListener()
+        val listener = createTestInterfaceStateListener()
         addInterfaceStateListener(listener)
         // Uses eventuallyExpect to account for interfaces that could already exist on device
         listener.eventuallyExpect(iface, STATE_LINK_UP, ROLE_CLIENT)
